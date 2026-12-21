@@ -9,6 +9,7 @@ term lives in a dedicated module; this class only wires them together.
 
 import warnings
 
+import numpy as np
 import xbudget
 
 from xwmt.wmt import WaterMassTransformations
@@ -24,6 +25,7 @@ from .mass import (
     mass_tendency,
 )
 from .close import close_budget
+from .profiles import MIN_THICKNESS, bin_content
 from .completeness import budget_completeness
 
 # Only the class this module defines. Re-exporting the helpers it happens to
@@ -77,6 +79,7 @@ class WaterMassBudget(WaterMassTransformations):
         rebin=False,
         decompose=(),
         assert_zero_transport=False,
+        min_thickness=MIN_THICKNESS,
     ):
         """Create a ``WaterMassBudget`` from an ``xgcm.Grid`` and an xbudget recipe.
 
@@ -102,7 +105,18 @@ class WaterMassBudget(WaterMassTransformations):
         cp, rho_ref : float
             Specific heat capacity and reference (Boussinesq) density.
         method : str (default: "default")
-            Vertical-transformation method: "default", "xhistogram", or "xgcm".
+            How every term is binned in lambda.
+
+            - "default" or "linear": one mean-preserving linear profile per layer,
+              shared by the mass, transport, source and tendency terms, so that
+              they are mutually consistent. See :mod:`xwmb.profiles`.
+            - "xgcm", "xhistogram": the behavior before v0.7.0, for comparison
+              only. Mass, transport and sources are remapped by ``xgcm`` and the
+              tendencies binned by the named method; the two do not match, and
+              the difference appears in the residual.
+
+            A lambda that is already the model's vertical coordinate is not
+            re-binned, and always uses "xgcm".
         rebin : bool (default: False)
             Force transformation into the target coordinates even when they exist.
         decompose : str or iterable of str (default: ())
@@ -111,6 +125,9 @@ class WaterMassBudget(WaterMassTransformations):
         assert_zero_transport : bool (default: False)
             Assert the net boundary transport vanishes, accelerating the calculation
             for domains where it is already known to be zero.
+        min_thickness : float (default: 0.1)
+            Layers no thicker than this (in the units of the thickness variable)
+            are merged with a neighbour before the "linear" profiles are built.
 
         Example
         -------
@@ -135,9 +152,12 @@ class WaterMassBudget(WaterMassTransformations):
             rho_ref=rho_ref,
             t_var=t_var,
             s_var=s_var,
-            method=method,
+            # "linear" is xwmb's own; xwmt validates against the methods it knows.
+            method="default" if method == "linear" else method,
             rebin=rebin,
         )
+        self.method = method
+        self.min_thickness = min_thickness
 
         self.full_recipe = recipe
         self.padding = {ax: self.grid.axes[ax].padding for ax in self.grid.axes.keys()}
@@ -149,6 +169,43 @@ class WaterMassBudget(WaterMassTransformations):
         self.assert_zero_transport = self.region.assert_zero_transport
 
         _warn_unlabelled_area(self.grid)
+
+    def uses_profiles(self, prebinned):
+        """Whether terms are binned with the layer profiles of :mod:`xwmb.profiles`."""
+        return not prebinned and self.method in ("default", "linear")
+
+    def _resolve_method(self, lam_var, integrate):
+        """The binning xwmt applies to the tendencies: the same as the other terms'."""
+        prebinned = self._prebinned(lam_var)
+        if self.uses_profiles(prebinned):
+            return "linear"
+        if self.method == "linear":  # prebinned: nothing to build a profile from
+            return "xhistogram" if self.rebin and integrate else "xgcm"
+        return super()._resolve_method(lam_var, integrate)
+
+    def _transform_one(
+        self, weights, lam, lam_i, bin_bounds, dim, method, integrate, output_name
+    ):
+        """Bin one tendency; extends xwmt's kernel with the "linear" method."""
+        if method != "linear":
+            return super()._transform_one(
+                weights, lam, lam_i, bin_bounds, dim, method, integrate, output_name
+            )
+        transformed = bin_content(
+            self.grid,
+            weights,
+            lam,
+            self.grid._ds[self.h_name],
+            {"center": f"{lam.name}_l_target"},
+            tendency=True,
+            min_thickness=self.min_thickness,
+            edges=bin_bounds,
+        )
+        if integrate:
+            transformed = transformed.sum(self._horizontal_dims)
+        transformed = (transformed / np.diff(bin_bounds)).rename(output_name)
+        transformed.attrs = {}
+        return transformed
 
     def mass_budget(
         self,

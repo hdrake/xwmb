@@ -22,6 +22,7 @@ from .coordinates import (
     interp_to_interfaces,
     transform_to_lambda,
 )
+from .profiles import bin_content, bin_cumulative
 
 __all__ = [
     "MASS_SOURCE_PATH",
@@ -92,18 +93,30 @@ def _lambda_interfaces(wmb, lambda_var, prebinned, axis="Z", suffix=""):
     return interfaces
 
 
+def _layers(wmb, lambda_var, axis="Z", suffix=""):
+    """Everything :mod:`xwmb.profiles` needs to know about the model layers."""
+    ds = wmb.grid._ds
+    return dict(
+        lam=ds[f"{lambda_var}{suffix}"],
+        h=ds[f"{wmb.h_name}{suffix}"],
+        axis=axis,
+        min_thickness=wmb.min_thickness,
+    )
+
+
 def layer_mass_term(wmb, lambda_name, target_coords, region, *, integrate=True, prebinned=False):
     """Mass per lambda layer within the region (not cumulatively integrated)."""
     grid = wmb.grid
     lambda_var = wmb.get_lambda_var(lambda_name)
-    target_data = _lambda_interfaces(wmb, lambda_var, prebinned, "Z")
-
-    mass_density = (
-        transform_to_lambda(
-            grid, wmb.rho_ref * grid._ds[wmb.h_name], target_coords, target_data
+    mass = wmb.rho_ref * grid._ds[wmb.h_name]
+    if wmb.uses_profiles(prebinned):
+        mass_density = bin_content(
+            grid, mass, target_coords=target_coords, **_layers(wmb, lambda_var)
         )
-        * region.mask
-    )
+    else:
+        target_data = _lambda_interfaces(wmb, lambda_var, prebinned, "Z")
+        mass_density = transform_to_lambda(grid, mass, target_coords, target_data)
+    mass_density = mass_density * region.mask
     density_units = _mass_density_units(wmb)
     _attrs.annotate(
         mass_density,
@@ -153,14 +166,15 @@ def mass_source_term(
         return None
     lambda_var = wmb.get_lambda_var(lambda_name)
     suffix = "greater_than" if greater_than else "less_than"
-    target_data = _lambda_interfaces(wmb, lambda_var, prebinned, "Z")
-
-    density = (
-        transform_to_lambda(
-            grid, grid._ds[mass_source_var], target_coords, target_data
-        )
-        * region.mask
-    )
+    profiles = wmb.uses_profiles(prebinned)
+    flux = grid._ds[mass_source_var]
+    if profiles:
+        layers = _layers(wmb, lambda_var)
+        density = bin_content(grid, flux, target_coords=target_coords, **layers)
+    else:
+        target_data = _lambda_interfaces(wmb, lambda_var, prebinned, "Z")
+        density = transform_to_lambda(grid, flux, target_coords, target_data)
+    density = density * region.mask
     grid._ds["mass_source_density"] = density
 
     accumulated = accumulate_in_lambda(
@@ -172,12 +186,21 @@ def mass_source_term(
         accumulated = accumulated.sum(_horizontal_dims(wmb, accumulated))
     grid._ds[f"mass_source_{suffix}"] = accumulated
 
+    if profiles:
+        source_term = region.mask * bin_cumulative(
+            grid, flux, target_coords=target_coords, greater_than=greater_than, **layers
+        )
+        if integrate:
+            source_term = source_term.sum(_horizontal_dims(wmb, source_term))
+    else:
+        source_term = interp_to_center(grid, accumulated, target_coords)
+
     # The remap, the cumulative sum in lambda, the regional sum and the interp to
     # layer centres are all unit-preserving, so the surface flux's own units carry
     # straight through. xbudget stamps them when it materializes the term.
     source = grid._ds[mass_source_var]
     return _attrs.annotate(
-        interp_to_center(grid, accumulated, target_coords),
+        source_term,
         "mass_source",
         units=_attrs.units_of(source),
         units_source="source" if _attrs.units_of(source) else None,
@@ -202,23 +225,19 @@ def mass_bounds_term(
     ax_bounds = wmb.ax_bounds
     suffix = "greater_than" if greater_than else "less_than"
 
-    if prebinned:
-        target_data = grid._ds[f"{lambda_var}_i"]
+    mass = wmb.rho_ref * grid._ds[f"{wmb.h_name}_bounds"]
+    profiles = wmb.uses_profiles(prebinned)
+    if profiles:
+        layers = _layers(wmb, lambda_var, ax_bounds, suffix="_bounds")
+        density = bin_content(grid, mass, target_coords=target_coords, **layers)
     else:
         target_data = _lambda_interfaces(
             wmb, lambda_var, prebinned, ax_bounds, suffix="_bounds"
         )
-
-    density = (
-        transform_to_lambda(
-            grid,
-            wmb.rho_ref * grid._ds[f"{wmb.h_name}_bounds"],
-            target_coords,
-            target_data,
-            axis=ax_bounds,
+        density = transform_to_lambda(
+            grid, mass, target_coords, target_data, axis=ax_bounds
         )
-        * region.mask
-    )
+    density = density * region.mask
     grid._ds["mass_density_bounds"] = density
 
     accumulated = accumulate_in_lambda(
@@ -229,7 +248,13 @@ def mass_bounds_term(
     mass_bounds_density = accumulated * grid.get_metric(accumulated, ("X", "Y"))
     grid._ds[f"mass_bounds_{suffix}"] = mass_bounds_density
 
-    mass_bounds = interp_to_center(grid, mass_bounds_density, target_coords)
+    if profiles:
+        mass_bounds = region.mask * bin_cumulative(
+            grid, mass, target_coords=target_coords, greater_than=greater_than, **layers
+        )
+        mass_bounds = mass_bounds * grid.get_metric(mass_bounds, ("X", "Y"))
+    else:
+        mass_bounds = interp_to_center(grid, mass_bounds_density, target_coords)
     if integrate:
         mass_bounds = mass_bounds.sum(_horizontal_dims(wmb, mass_bounds))
     return _attrs.annotate(

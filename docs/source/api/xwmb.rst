@@ -18,6 +18,7 @@ Submodules
    xwmb.completeness
    xwmb.coordinates
    xwmb.mass
+   xwmb.profiles
    xwmb.regions
    xwmb.transformations
    xwmb.transport
