@@ -30,6 +30,7 @@ from .coordinates import (
     transform_to_lambda,
     vertical_grid,
 )
+from .profiles import bin_content, bin_cumulative
 
 __all__ = [
     "transport_varnames",
@@ -145,14 +146,12 @@ def convergent_transport_term(
             f"Lateral transports {utr!r}/{vtr!r} are not available in `grid._ds`!"
         )
 
-    if along_section:
-        layer_conv = _convergence_along_section(
-            wmb, region, lambda_var, target_coords, utr, vtr, prebinned
-        )
-    else:
-        layer_conv = _convergence_from_divergence(
-            wmb, region, lambda_var, target_coords, utr, vtr, prebinned
-        )
+    method = (
+        _convergence_along_section if along_section else _convergence_from_divergence
+    )
+    layer_conv, conv = method(
+        wmb, region, lambda_var, target_coords, utr, vtr, prebinned, greater_than
+    )
     grid._ds["convergent_mass_transport_layer"] = layer_conv
 
     accumulated = accumulate_in_lambda(
@@ -164,7 +163,8 @@ def convergent_transport_term(
     )
     grid._ds[accumulated.name] = accumulated
 
-    conv = interp_to_center(grid, accumulated, target_coords)
+    if conv is None:
+        conv = interp_to_center(grid, accumulated, target_coords)
     if integrate:
         if "sect" in conv.dims:
             grid._ds["convergent_mass_transport_along"] = conv
@@ -243,8 +243,12 @@ def _budget_units(wmb):
 
 
 def _convergence_along_section(
-    wmb, region, lambda_var, target_coords, utr, vtr, prebinned
+    wmb, region, lambda_var, target_coords, utr, vtr, prebinned, greater_than
 ):
+    """Convergence in each lambda bin, and the bin means of its cumulative sum.
+
+    The second is ``None`` unless the terms are binned with layer profiles.
+    """
     grid = wmb.grid
     # sectionate needs a horizontal-only grid (a Z axis breaks its corner padding);
     # `_ds` is shared, so transports/tracers still resolve against the full dataset.
@@ -255,7 +259,8 @@ def _convergence_along_section(
     # since it sits on its own dimension and is dropped by the extraction below.)
     hgrid = horizontal_grid(grid)
 
-    convs, tracers = [], []
+    profiles = wmb.uses_profiles(prebinned)
+    convs, tracers, thicknesses = [], [], []
     for loop in region.boundaries:
         conv = sectionate.convergent_transport(
             hgrid,
@@ -277,6 +282,12 @@ def _convergence_along_section(
                     lambda_var, hgrid, loop.i_c, loop.j_c, f_c=loop.f_c
                 )
             )
+        if profiles:
+            thicknesses.append(
+                sectionate.extract_tracer(
+                    wmb.h_name, hgrid, loop.i_c, loop.j_c, f_c=loop.f_c
+                )
+            )
 
     conv = xr.concat(convs, dim="sect") if len(convs) > 1 else convs[0]
     grid._ds["convergent_mass_transport_original"] = conv
@@ -286,6 +297,23 @@ def _convergence_along_section(
     else:
         tracer = xr.concat(tracers, dim="sect") if len(tracers) > 1 else tracers[0]
         grid._ds[f"{lambda_var}_sect"] = tracer
+        if profiles:
+            h = (
+                xr.concat(thicknesses, dim="sect")
+                if len(thicknesses) > 1
+                else thicknesses[0]
+            )
+            grid._ds[f"{wmb.h_name}_sect"] = h
+            layers = dict(
+                lam=tracer,
+                h=h,
+                target_coords=target_coords,
+                min_thickness=wmb.min_thickness,
+            )
+            return (
+                bin_content(grid, conv, **layers),
+                bin_cumulative(grid, conv, greater_than=greater_than, **layers),
+            )
         # The section tracer has no face dimension, so interpolate it to interfaces
         # with a vertical-only grid (avoids xgcm's face-connection padding path).
         target_data = interp_to_interfaces(vertical_grid(grid, "Z"), tracer, "Z").rename(
@@ -293,12 +321,16 @@ def _convergence_along_section(
         )
         grid._ds[f"{lambda_var}_i_sect"] = target_data
 
-    return transform_to_lambda(grid, conv, target_coords, target_data)
+    return transform_to_lambda(grid, conv, target_coords, target_data), None
 
 
 def _convergence_from_divergence(
-    wmb, region, lambda_var, target_coords, utr, vtr, prebinned
+    wmb, region, lambda_var, target_coords, utr, vtr, prebinned, greater_than
 ):
+    """Convergence in each lambda bin, and the bin means of its cumulative sum.
+
+    The second is ``None`` unless the terms are binned with layer profiles.
+    """
     grid = wmb.grid
     if region.is_multitile or getattr(grid, "_facedim", None) is not None:
         raise NotImplementedError(
@@ -309,6 +341,28 @@ def _convergence_from_divergence(
     zc = grid.axes["Z"].coords["center"]
     xo = grid.axes["X"].coords["outer"]
     yo = grid.axes["Y"].coords["outer"]
+
+    if wmb.uses_profiles(prebinned):
+
+        def convergence(binning, **kwargs):
+            divergence = 0.0
+            for transport, axis in ((utr, "X"), (vtr, "Y")):
+                binned = binning(
+                    grid,
+                    grid._ds[transport],
+                    lam=grid.interp(grid._ds[lambda_var], axis),
+                    h=grid.interp(grid._ds[wmb.h_name], axis),
+                    target_coords=target_coords,
+                    min_thickness=wmb.min_thickness,
+                    **kwargs,
+                )
+                divergence = divergence + grid.diff(binned, axis)
+            return -divergence * region.mask
+
+        return (
+            convergence(bin_content),
+            convergence(bin_cumulative, greater_than=greater_than),
+        )
 
     if prebinned:
         lam_XZ = grid._ds[f"{lambda_var}_i"]
@@ -333,4 +387,4 @@ def _convergence_from_divergence(
         ).fillna(0.0),
         "Y",
     )
-    return -(divergence_X + divergence_Y) * region.mask
+    return -(divergence_X + divergence_Y) * region.mask, None

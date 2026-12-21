@@ -64,6 +64,7 @@ xwmb/
   transport.py        convergent transport: along-section (sectionate, multi-tile)
                       and grid-cell divergence methods; mass-source term
   mass.py             layer mass, mass-snapshot bounds, mass_tendency
+  profiles.py         one linear profile per layer, used to bin every term in λ
   attrs.py            units and metadata for the derived variables
   completeness.py     is the budget closed? -> CompletenessReport
   close.py            close_budget(): realized -> residual -> spurious mixing
@@ -120,6 +121,20 @@ are present or *legitimately* zero — and `close_budget` emits
 `spurious_numerical_mixing` only when the audit is clean. Otherwise it still
 computes `residual`, but warns, names each gap, and stamps
 `xwmb_unaccounted_terms`.
+
+## Binning every term the same way
+
+The residual is also only meaningful if every term is binned in λ by the same
+operator. `profiles.py` gives each layer one linear, mean-preserving λ profile and
+uses it for the mass, the transport, the mass source and the tendencies; the
+tendency gets a profile from the same (linear) operator, so its binned value is the
+rate of change of the binned mass. Cumulative terms are exact averages over each λ
+bin, like the transformation rates, not the mean of the two edge values.
+
+This is `method="default"` (or `"linear"`). `"xgcm"` and `"xhistogram"` keep the
+earlier behavior, in which the tendencies are binned differently from the mass and
+the difference lands in the residual. A λ that is already the model's vertical
+coordinate is not re-binned, so those budgets are unaffected.
 
 ## Multi-tile (`face_connections`) support
 

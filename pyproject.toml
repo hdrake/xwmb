@@ -51,6 +51,8 @@ dependencies = [
     # directly because xwmb's public API exposes the choice. (xwmt itself requires
     # `xeos[teos10] >= 0.2.3`, so the resolver will pick that up regardless.)
     "xeos >= 0.2.2",
+    # Compiles the column kernel in `xwmb.profiles`. xgcm already requires it.
+    "numba",
 ]
 
 [project.urls]
